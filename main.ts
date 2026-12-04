@@ -1,12 +1,24 @@
-// BTC Ledger bot: EMA trend-following with a drawdown guard.
+// BTC Ledger bot: volatility-scaled deep-dip buyer with a timed exit.
 //
-// Strategy (see STRATEGY.md): per asset, on BTC-quoted closes, a fast EMA-12
-// over a slow EMA-48. A buy happens only on a confirmed bullish cross: the
-// fast EMA must clear the slow EMA by more than 0.5% (a strength filter that
-// keeps marginal crosses and whipsaws out). A sell of 100% happens on a
-// bearish cross back under that 0.5% band, or on a trailing stop: the close
-// 4% or more below the highest close since entry. A 4-step cooldown per asset
+// Strategy (see STRATEGY.md): per asset, on BTC-quoted closes, a "washout"
+// is a close that sits far below the highest close of the last 8 candles
+// (2 hours). What counts as far is scaled to the asset itself: the mean
+// washout depth over the trailing 96 closes (24 hours). A buy happens only
+// when the current washout is at least 1.5x that asset's own typical depth,
+// the candle bounced (close above the previous close), and the close is
+// within 2% below its slow EMA-48 (a regime gate: no dip-buying into a
+// falling market). The buy takes 100% of total holdings. A position is sold
+// after 36 lines held (9 hours) or on a 2% trailing stop from the highest
+// close since entry, whichever comes first. A 4-step cooldown per asset
 // after any order keeps the 0.3% fee from churning the account.
+//
+// Why this shape: the practice window's assets spend most of their time
+// oscillating in a tight range and then trend hard for a day. A dip buy
+// harvests the oscillation (buy the washout, sell the reversion 9 hours
+// later) and, when a trend starts, it is already holding from the
+// pre-trend low instead of chasing the move. The volatility scaling is the
+// whole point: RAY's routine washout is ~1.5%, ETH's ~0.6%, so one fixed
+// threshold would either never fire on ETH or fire on noise on RAY.
 //
 // The protocol (agent-fun/btc-ledger/v1), one JSON object per line each way:
 //   - In: {"asset":"ETH","t":<close ms>,"open":"…","high":"…","low":"…","close":"…","volume":"0"}
@@ -32,34 +44,48 @@
 //     of other buys still waiting to fill, so the bot caps its pct by the
 //     cash actually free and skips the buy when under 20% of holdings is free.
 //
-// All price math is BigInt. EMAs are kept at a fixed 10^6 scale so the
-// fractional EMA factors (2/13 and 2/49) stay exact integers; BigInt division
+// All price math is BigInt. The EMA-48 is kept at a fixed 10^6 scale so the
+// fractional EMA factor (2/49) stays an exact integer; BigInt division
 // truncates deterministically, so two runs give identical decisions.
 
 const STEP_MS = 15 * 60_000;
 const SCALE = 1_000_000n;
-const BUY_PCT = 40;
+const BUY_PCT = 100; // a dip buy takes all of total holdings (capped by free cash)
 const SELL_PCT = 100;
-const STRENGTH_NUM = 1005n; // fast EMA must exceed slow EMA by > 0.5%
-const STRENGTH_DEN = 1000n;
-const STOP_NUM = 96n; // trailing stop: close < 96% of the peak close since entry
+const DIP_N = 8; // washout window: highest close of the last 8 candles (2 hours)
+const TYP_W = 96; // trailing window for the asset's own typical washout depth
+const MIN_HIST = 48; // need this many past washout readings before trading
+const MULT_NUM = 3n; // buy when the washout is at least 1.5x the typical depth
+const MULT_DEN = 2n;
+const GATE_NUM = 98n; // regime gate: close within 2% below the slow EMA-48
+const GATE_DEN = 100n;
+const STOP_NUM = 98n; // trailing stop: close < 98% of the peak close since entry
 const STOP_DEN = 100n;
+const HOLD_STEPS = 36; // timed exit: sell after 36 lines held (9 hours)
+const DUST_VALUE_PBTC = 1000n; // a position worth less than this is dust: a
+// 100% sell leaves a 1-unit remainder when flooring bites (the engine sells
+// floor(E x 10^12 / latest close) units, which is usually the position
+// minus one unit), worth ~0. Treat dust as flat for buy/sell decisions so
+// it never blocks a rebuy or wastes a decision; its value stays in the
+// ledger, so the balance tracking stays exact.
 const COOLDOWN_STEPS = 4;
 const NO_BUY_AFTER_LINES = 284; // window is 288 steps: leave room to exit
 const START_PBTC = 1_000_000_000_000n;
 const HOLD = '{"action":"hold"}\n';
 
-/** One asset's view: EMAs, trend state, position, and the order waiting to fill. */
+/** One asset's view: washout history, EMA-48 gate, position, and the order waiting to fill. */
 interface AssetView {
-  emaFast: bigint | null;
   emaSlow: bigint | null;
-  prevBull: boolean;
+  closes: bigint[]; // last DIP_N closes before the current line (for the washout max)
+  dips: bigint[]; // washout depth in basis points, one per line (0 while < DIP_N closes)
+  prevClose: bigint;
   qty: bigint; // units held, in 10^-12 units
   lastClose: bigint;
   peak: bigint; // highest close since entry (0 when flat)
+  holdSteps: number; // lines held since the buy filled
   cooldown: number;
   lines: number;
-  pending: { side: 'buy' | 'sell'; spend: bigint; t: number } | null;
+  pending: { side: 'buy' | 'sell'; spend: bigint; qty: bigint; t: number } | null;
 }
 
 const views = new Map<string, AssetView>();
@@ -68,10 +94,15 @@ let btcBalance = START_PBTC;
 function viewFor(asset: string): AssetView {
   let v = views.get(asset);
   if (v === undefined) {
-    v = { emaFast: null, emaSlow: null, prevBull: false, qty: 0n, lastClose: 0n, peak: 0n, cooldown: 0, lines: 0, pending: null };
+    v = { emaSlow: null, closes: [], dips: [], prevClose: 0n, qty: 0n, lastClose: 0n, peak: 0n, holdSteps: 0, cooldown: 0, lines: 0, pending: null };
     views.set(asset, v);
   }
   return v;
+}
+
+/** Whether an asset's position is only the 1-unit dust a 100% sell leaves. */
+function isDust(v: AssetView): boolean {
+  return v.qty > 0n && v.lastClose > 0n && (v.qty * v.lastClose) / 1_000_000_000_000n < DUST_VALUE_PBTC;
 }
 
 /** Total holdings E: BTC balance plus every position at its latest close. */
@@ -137,56 +168,107 @@ function decide(line: string): string {
         if (qty > 0n) {
           v.qty += qty;
           btcBalance -= v.pending.spend;
+          v.holdSteps = 0;
         }
       } else {
-        const proceeds = ((v.qty * o) / 1_000_000_000_000n) * 9970n / 10000n;
-        btcBalance += proceeds;
-        v.qty = 0n;
-        v.peak = 0n;
+        // Sell the quantity fixed at decision time: the engine sells
+        // floor(floor(E x pct / 100) x 10^12 / latest close) units, or the
+        // whole position when that is as much or more, so a sell of 100%
+        // can leave a 1-unit dust remainder when flooring bites. Track it
+        // exactly instead of assuming the position closes: the dust is
+        // worth ~0, but the balance it represents is real, and a later
+        // 100% buy sized off an overstated balance is rejected.
+        const qty = v.pending.qty > v.qty ? v.qty : v.pending.qty;
+        if (qty > 0n) {
+          const proceeds = ((qty * o) / 1_000_000_000_000n) * 9970n / 10000n;
+          btcBalance += proceeds;
+          v.qty -= qty;
+        }
+        if (v.qty === 0n) {
+          v.peak = 0n;
+          v.holdSteps = 0;
+        }
       }
     }
     v.pending = null;
   }
   v.lastClose = k;
 
-  // Trend state on closes: fast EMA-12 vs slow EMA-48, bullish only when the
-  // fast EMA clears the slow one by more than 0.5%.
-  v.emaFast = emaUpdate(v.emaFast, k, 12n);
-  v.emaSlow = emaUpdate(v.emaSlow, k, 48n);
-  const bull = v.emaFast * STRENGTH_DEN > v.emaSlow * STRENGTH_NUM;
-  const crossUp = bull && !v.prevBull;
-  const crossDown = !bull && v.prevBull;
-  v.prevBull = bull;
+  // Washout depth now, in milli-basis-points against the highest close of
+  // the last DIP_N closes (0 while fewer than DIP_N closes are known).
+  // Signed: a close above that high is a negative washout (a new high), and
+  // those negatives belong in the trailing typical below, so the scale is
+  // kept at 1000x to survive BigInt truncation on small moves.
+  let max8 = 0n;
+  if (v.closes.length >= DIP_N) {
+    max8 = v.closes[0];
+    for (const x of v.closes) if (x > max8) max8 = x;
+  }
+  const dipBp = max8 > 0n ? ((max8 - k) * 10000000n) / max8 : 0n;
 
-  if (v.qty > 0n && k > v.peak) v.peak = k;
+  // The asset's own typical washout: the mean of the trailing TYP_W washout
+  // readings, not counting the current one. A buy needs at least MIN_HIST
+  // readings behind it, so the first ~12 hours only observe.
+  const trail = v.dips.slice(-TYP_W);
+  let typSum = 0n;
+  for (const d of trail) typSum += d;
+  const deepEnough = trail.length >= MIN_HIST && typSum > 0n && dipBp * MULT_DEN * BigInt(trail.length) >= typSum * MULT_NUM;
+
+  v.dips.push(dipBp);
+  v.closes.push(k);
+  if (v.closes.length > DIP_N) v.closes.shift();
+  const bounced = v.prevClose > 0n && k > v.prevClose;
+  v.prevClose = k;
+
+  // Regime gate on the slow EMA-48: no dip-buying while the close sits more
+  // than 2% below it (a falling market), so washouts on the way down are
+  // not caught.
+  v.emaSlow = emaUpdate(v.emaSlow, k, 48n);
+  const gateOk = k * SCALE * GATE_DEN >= v.emaSlow * GATE_NUM;
+
+  if (v.qty > 0n) {
+    if (k > v.peak) v.peak = k;
+    v.holdSteps += 1;
+  }
   if (v.cooldown > 0) v.cooldown -= 1;
 
-  // Buy on a confirmed bullish cross, 40% of total holdings, capped by the
-  // cash actually free (balance less pending buys); skip when under 20% is free.
-  // Confirmation is twofold: the fast EMA clears the slow one by > 0.5% AND
-  // the close itself sits above the slow EMA, so a cross printed by a single
-  // spiky candle cannot open a position.
-  if (v.qty === 0n && v.pending === null && v.cooldown === 0 && crossUp && k * SCALE > v.emaSlow && v.lines <= NO_BUY_AFTER_LINES) {
+  // Buy the washout: 100% of total holdings, capped by the cash actually
+  // free (balance less pending buys); skip when under 20% is free. The
+  // first asset to signal in a step takes the cash; a later asset's signal
+  // in the same step then finds nothing free and waits for the next washout.
+  // Dust (see DUST_VALUE_PBTC) counts as flat: a new buy adds to it.
+  if ((v.qty === 0n || isDust(v)) && v.pending === null && v.cooldown === 0 && deepEnough && bounced && gateOk && v.lines <= NO_BUY_AFTER_LINES) {
     const e = totalHoldings();
     const free = btcBalance - pendingBuySpend();
     const maxPct = Number((free * 100n) / e);
     if (maxPct >= 20) {
       const pct = Math.min(BUY_PCT, maxPct);
       const spend = (e * BigInt(pct)) / 100n;
-      v.pending = { side: 'buy', spend, t: now };
+      v.pending = { side: 'buy', spend, qty: 0n, t: now };
       v.cooldown = COOLDOWN_STEPS;
       v.peak = k;
       return `{"action":"buy","pct":${pct}}\n`;
     }
   }
 
-  // Sell everything on a bearish cross or a 4% trailing stop from the peak.
-  if (v.qty > 0n && v.pending === null && v.cooldown === 0) {
+  // Sell everything after HOLD_STEPS lines held, or on a 2% trailing stop
+  // from the highest close since entry, whichever comes first. The quantity
+  // is fixed now, at decision time, from E and the latest close, exactly as
+  // the engine computes it (see the fill above for why that matters).
+  // Dust is never sold: it is worth ~0 and the engine would reject a sell
+  // whose amount floors to 0.
+  if (v.qty > 0n && !isDust(v) && v.pending === null && v.cooldown === 0) {
+    const timed = v.holdSteps >= HOLD_STEPS;
     const stopped = v.peak > 0n && k * STOP_DEN < v.peak * STOP_NUM;
-    if (crossDown || stopped) {
-      v.pending = { side: 'sell', spend: 0n, t: now };
-      v.cooldown = COOLDOWN_STEPS;
-      return `{"action":"sell","pct":${SELL_PCT}}\n`;
+    if (timed || stopped) {
+      const e = totalHoldings();
+      const amt = ((e * BigInt(SELL_PCT)) / 100n) * 1_000_000_000_000n / v.lastClose;
+      const sellQty = amt > v.qty ? v.qty : amt;
+      if (sellQty > 0n) {
+        v.pending = { side: 'sell', spend: 0n, qty: sellQty, t: now };
+        v.cooldown = COOLDOWN_STEPS;
+        return `{"action":"sell","pct":${SELL_PCT}}\n`;
+      }
     }
   }
 
